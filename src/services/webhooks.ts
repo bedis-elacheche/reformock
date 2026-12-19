@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import * as store from "./store.ts";
 import { config } from "../config.ts";
 import { checkWebhookUrl } from "../utils/ssrf.ts";
+import { signWebhook } from "../utils/webhook-signature.ts";
 import type {
   CreateWebhookParams,
   Flow,
@@ -78,24 +80,21 @@ function matches(w: WebhookRecord, flow: Flow): boolean {
   return true;
 }
 
-function sign(payload: string, timestamp: number, keyBuf: Buffer): string {
-  const fingerprint = `${payload}@${timestamp}`;
-  return crypto.createHmac("sha256", keyBuf).update(fingerprint).digest("base64");
-}
+const MAX_RETRY_DELAY_MS = 60_000;
 
-async function post(w: WebhookRecord, flowObj: FlowDTO): Promise<void> {
+type Attempt = { ok: true } | { ok: false; error: string; retry: boolean };
+
+async function attempt(w: WebhookRecord, payload: string): Promise<Attempt> {
   const check = await checkWebhookUrl(w.callbackUrl);
   if (!check.ok) {
-    console.log(`[webhook] émission bloquée vers ${w.callbackUrl} : ${check.reason}`);
-    return;
+    // Un callbackUrl interdit le restera ; seule une panne DNS mérite un nouvel essai.
+    return { ok: false, error: `émission bloquée : ${check.reason}`, retry: !!check.transient };
   }
-  const payload = JSON.stringify(flowObj);
+  // Signé à chaque tentative : l'horodatage reste frais et passe la fenêtre anti-rejeu.
   const timestamp = Math.floor(Date.now() / 1000);
-  const signature = sign(payload, timestamp, w.signingKeyBuf);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const signature = signWebhook(payload, timestamp, w.signingKeyBuf);
   try {
-    await fetch(w.callbackUrl, {
+    const res = await fetch(w.callbackUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -103,13 +102,35 @@ async function post(w: WebhookRecord, flowObj: FlowDTO): Promise<void> {
         "Afnor-Signature-Timestamp": String(timestamp),
       },
       body: payload,
-      signal: controller.signal,
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
     });
+    await res.body?.cancel();
+    return res.ok ? { ok: true } : { ok: false, error: `HTTP ${res.status}`, retry: true };
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    console.log(`[webhook] échec d'émission vers ${w.callbackUrl} : ${message}`);
-  } finally {
-    clearTimeout(timer);
+    return { ok: false, error: e instanceof Error ? e.message : String(e), retry: true };
+  }
+}
+
+async function post(w: WebhookRecord, flowObj: FlowDTO): Promise<void> {
+  const payload = JSON.stringify(flowObj);
+  const { maxAttempts, retryBaseMs } = config.webhooks;
+  for (let n = 1; n <= maxAttempts; n++) {
+    const result = await attempt(w, payload);
+    if (result.ok) {
+      return;
+    }
+    console.log(`[webhook] échec ${n}/${maxAttempts} vers ${w.callbackUrl} : ${result.error}`);
+    if (!result.retry || n === maxAttempts) {
+      return;
+    }
+    // Délai croissant (base, 2×base, 4×base…) plafonné à une minute ; le timer ne retient
+    // pas l'arrêt du process.
+    const delay = Math.min(retryBaseMs * 2 ** (n - 1), MAX_RETRY_DELAY_MS);
+    await sleep(delay, undefined, { ref: false });
+    if (!webhooks.has(w.webhookId)) {
+      return;
+    }
   }
 }
 
