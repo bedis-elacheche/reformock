@@ -190,7 +190,25 @@ curl -s -X POST http://localhost:3000/v1/webhooks \
 - `Afnor-Signature-Timestamp` : epoch en secondes ;
 - `Afnor-Signature` : `base64(HMAC-SHA-256(payload + "@" + timestamp))` calculé avec la `signingKey` renvoyée à la souscription.
 
-Vérifiez la signature en recomposant l'empreinte `corps + "@" + timestamp` et en la comparant à l'en-tête. `GET /v1/webhooks` liste vos abonnements ; `DELETE /v1/webhooks/{webhookUid}` les supprime.
+Vérifiez la signature en recomposant l'empreinte `corps + "@" + timestamp` et en la comparant à l'en-tête, en temps constant, puis refusez un horodatage à plus de 5 minutes de votre horloge : un appel intercepté ne peut pas être rejoué au-delà. [`src/utils/webhook-signature.ts`](src/utils/webhook-signature.ts) exporte `verifyWebhook`, qui fait les deux, à copier dans votre récepteur :
+
+```ts
+import { verifyWebhook } from "./webhook-signature.ts";
+
+// corps brut, avant tout JSON.parse
+const ok = verifyWebhook({
+  payload: rawBody,
+  signature: req.headers["afnor-signature"],
+  timestamp: req.headers["afnor-signature-timestamp"],
+  signingKey, // reçue à la souscription
+  toleranceSeconds: 300, // par défaut
+});
+if (!ok) return reply.code(401).send();
+```
+
+Toute réponse hors `2xx` (redirections comprises), une erreur réseau ou un délai de 5 s dépassé compte comme un échec : l'envoi est retenté jusqu'à `WEBHOOK_MAX_ATTEMPTS` fois au total, avec un délai qui double à chaque essai à partir de `WEBHOOK_RETRY_BASE_MS` (1 s, 2 s, 4 s, 8 s par défaut). Chaque tentative est signée avec un horodatage frais ; une même notification peut donc arriver plusieurs fois, et dans le désordre (un statut retenté peut arriver après le suivant) : dédoublonnez sur `flowId` et le statut, et gardez le statut le plus récent par sa date, pas par l'ordre d'arrivée. Un `callbackUrl` refusé par l'anti-SSRF n'est pas retenté (un nom d'hôte momentanément introuvable l'est) ; un webhook supprimé arrête ses tentatives.
+
+`GET /v1/webhooks` liste vos abonnements ; `DELETE /v1/webhooks/{webhookUid}` les supprime.
 
 Deux garde-fous protègent le mock contre les abus :
 
@@ -226,6 +244,8 @@ cp .env.example .env   # puis ajustez les valeurs ; .env n'est jamais committé
 | `TOKEN_TTL_SECONDS`                       | `3600`                        | Durée de vie des jetons                                                                                                             |
 | `MAX_WEBHOOKS`                            | `50`                          | Nombre maximal de webhooks enregistrables (0 = illimité) ; au-delà, `POST /v1/webhooks` renvoie `403 WEBHOOK_LIMIT_REACHED`         |
 | `WEBHOOK_ALLOW_PRIVATE`                   | `false`                       | `true` pour autoriser des `callbackUrl` vers des adresses privées/loopback (protection anti-SSRF désactivée, pratique en dev local) |
+| `WEBHOOK_MAX_ATTEMPTS`                    | `5`                           | Nombre total de tentatives d'envoi d'un webhook, la première comprise (1 à 10)                                                      |
+| `WEBHOOK_RETRY_BASE_MS`                   | `1000`                        | Délai avant la première nouvelle tentative (ms), doublé à chaque essai, plafonné à 1 min                                            |
 
 ## Tests
 
@@ -239,7 +259,7 @@ pnpm typecheck:test    # vérifie le typage des tests et des sources
 ```
 
 - **Tests unitaires** (`test/unit/`) : détection de syntaxe et extraction de métadonnées (`parse`), modèle de stockage en mémoire et recherche/pagination par curseur (`store`), générateurs de données (SIREN/SIRET valides au sens de Luhn, clé TVA, cohérence des totaux) et générateurs XML/PDF (UBL, CII, CDAR, PDF), avec aller-retour génération → parsing.
-- **Tests d'intégration** (`test/integration/`) : OAuth2 et middleware bearer, dépôt de flux `multipart` (checksum, auto-détection), recherche standard et pagination, téléchargement par `docType`, routes `admin` (inject, statut forcé, génération, reset), et webhooks avec **vérification réelle de la signature HMAC-SHA-256** via un callback local.
+- **Tests d'intégration** (`test/integration/`) : OAuth2 et middleware bearer, dépôt de flux `multipart` (checksum, auto-détection), recherche standard et pagination, téléchargement par `docType`, routes `admin` (inject, statut forcé, génération, reset), et webhooks avec **vérification réelle de la signature HMAC-SHA-256** via un callback local, nouvelles tentatives comprises ; la vérification côté récepteur (signature fausse, corps modifié, horodatage périmé) est testée unitairement.
 
 L'application est construite par `buildApp()` ([`src/app.ts`](src/app.ts)), ce qui permet aux tests d'utiliser `fastify.inject()` sans ouvrir de port ni démarrer le simulateur. [`src/index.ts`](src/index.ts) ne fait qu'assembler `buildApp()`, le seed et l'écoute réseau.
 

@@ -31,6 +31,8 @@ const ConfigSchema = z
     MAX_STORE_MB: z.coerce.number().int().min(0).default(384),
     MAX_WEBHOOKS: z.coerce.number().int().min(0).default(50),
     WEBHOOK_ALLOW_PRIVATE: z.stringbool().default(false),
+    WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(5),
+    WEBHOOK_RETRY_BASE_MS: z.coerce.number().int().min(0).max(60_000).default(1000),
     RATE_LIMIT_ENABLED: z.stringbool().default(true),
     RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(100),
     RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).default(60),
@@ -64,6 +66,8 @@ const ConfigSchema = z
     webhooks: {
       max: env.MAX_WEBHOOKS,
       allowPrivate: env.WEBHOOK_ALLOW_PRIVATE,
+      maxAttempts: env.WEBHOOK_MAX_ATTEMPTS,
+      retryBaseMs: env.WEBHOOK_RETRY_BASE_MS,
     },
     rateLimit: {
       enabled: env.RATE_LIMIT_ENABLED,

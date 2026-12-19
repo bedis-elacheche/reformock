@@ -1,4 +1,4 @@
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
@@ -7,6 +7,8 @@ import { once } from "node:events";
 import { newApp, getToken, authHeader } from "../helpers.ts";
 import * as store from "../../src/services/store.ts";
 import * as webhooks from "../../src/services/webhooks.ts";
+import { config } from "../../src/config.ts";
+import { verifyWebhook } from "../../src/utils/webhook-signature.ts";
 import type { FastifyInstance } from "fastify";
 
 let app: FastifyInstance;
@@ -15,7 +17,14 @@ let token: string;
 before(async () => {
   app = await newApp();
   token = await getToken(app);
+  config.webhooks.retryBaseMs = 10;
   webhooks.start();
+});
+afterEach(() => {
+  // Un abonnement laissé par un test pourrait viser le port réattribué au récepteur suivant.
+  for (const w of webhooks.listWebhooks()) {
+    webhooks.deleteWebhook(w.webhookId);
+  }
 });
 after(() => app.close());
 
@@ -160,6 +169,94 @@ test("a non-matching flow does not trigger the webhook", async () => {
     store.createFlow({ flowType: "SupplierInvoice", flowDirection: "In", flowSyntax: "UBL" });
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(received.length, 0);
+  } finally {
+    server.close();
+  }
+});
+
+async function listen(
+  handler: http.RequestListener,
+): Promise<{ server: http.Server; callbackUrl: string }> {
+  const server = http.createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (addr === null || typeof addr === "string") {
+    throw new Error("no server address");
+  }
+  return { server, callbackUrl: `http://127.0.0.1:${addr.port}/hook` };
+}
+
+async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+  for (let waited = 0; waited < ms && !cond(); waited += 20) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test("a failed delivery is retried and every attempt is freshly signed", async () => {
+  const deliveries: { ok: boolean; verified: boolean }[] = [];
+  let signingKey = "";
+  const { server, callbackUrl } = await listen((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const verified = verifyWebhook({
+        payload: Buffer.concat(chunks).toString("utf8"),
+        signature: req.headers["afnor-signature"],
+        timestamp: req.headers["afnor-signature-timestamp"],
+        signingKey,
+      });
+      const ok = deliveries.length >= 2;
+      deliveries.push({ ok, verified });
+      res.statusCode = ok ? 200 : 503;
+      res.end();
+    });
+  });
+
+  try {
+    const sub = await app.inject({
+      method: "POST",
+      url: "/v1/webhooks",
+      headers: authHeader(token),
+      payload: { callbackUrl, flowTypes: ["CustomerInvoice"], flowDirection: "Out" },
+    });
+    signingKey = sub.json().signingKey;
+
+    store.createFlow({ flowType: "CustomerInvoice", flowDirection: "Out", flowSyntax: "UBL" });
+
+    await waitFor(() => deliveries.length >= 3);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(deliveries.length, 3, "two failures then one success, no extra call");
+    assert.ok(deliveries.every((d) => d.verified));
+    assert.deepEqual(
+      deliveries.map((d) => d.ok),
+      [false, false, true],
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test("retries stop after WEBHOOK_MAX_ATTEMPTS", async () => {
+  let calls = 0;
+  const { server, callbackUrl } = await listen((_req, res) => {
+    calls++;
+    res.statusCode = 500;
+    res.end();
+  });
+
+  try {
+    await app.inject({
+      method: "POST",
+      url: "/v1/webhooks",
+      headers: authHeader(token),
+      payload: { callbackUrl, flowTypes: ["CustomerInvoice"], flowDirection: "In" },
+    });
+    store.createFlow({ flowType: "CustomerInvoice", flowDirection: "In", flowSyntax: "UBL" });
+
+    await waitFor(() => calls >= config.webhooks.maxAttempts);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(calls, config.webhooks.maxAttempts);
   } finally {
     server.close();
   }

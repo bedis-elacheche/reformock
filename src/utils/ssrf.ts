@@ -7,6 +7,8 @@ import { config } from "../config.ts";
 export interface UrlCheck {
   ok: boolean;
   reason?: string;
+  /** Échec qui peut passer (résolution DNS), par opposition à une URL interdite. */
+  transient?: boolean;
 }
 
 export const ipv4Schema = z.ipv4();
@@ -112,7 +114,7 @@ export async function checkWebhookUrl(rawUrl: string): Promise<UrlCheck> {
   try {
     addresses = await dns.promises.lookup(hostname, { all: true, verbatim: true });
   } catch {
-    return { ok: false, reason: "callbackUrl : le nom d'hôte est introuvable." };
+    return { ok: false, reason: "callbackUrl : le nom d'hôte est introuvable.", transient: true };
   }
 
   if (addresses.length === 0 || addresses.some((a) => isPrivateAddress(a.address))) {
