@@ -4,7 +4,7 @@
 [![Docker Pulls](https://img.shields.io/docker/pulls/belacheche/reformock?logo=docker)](https://hub.docker.com/r/belacheche/reformock)
 [![Docker Image Version](https://img.shields.io/docker/v/belacheche/reformock?sort=semver&logo=docker&label=docker%20hub)](https://hub.docker.com/r/belacheche/reformock)
 
-Image Docker Node.js simulant une **PDP (Plateforme de Dématérialisation Partenaire)** exposant l'API Flow Service de la norme expérimentale **AFNOR XP Z12-013** (réforme de la facturation électronique française), pour tester une chaîne d'intégration en l'absence d'environnement de test.
+Image Docker Node.js simulant une **PDP (Plateforme de Dématérialisation Partenaire)** exposant les API Flow Service et Directory Service (annuaire, en lecture seule) de la norme expérimentale **AFNOR XP Z12-013** (réforme de la facturation électronique française), pour tester une chaîne d'intégration en l'absence d'environnement de test.
 
 Le serveur **génère automatiquement des factures fictives** (UBL 2.1, UN/CEFACT CII, lisible PDF) et des **statuts de cycle de vie** (syntaxe CDAR), et les expose via les routes obligatoires de la norme.
 
@@ -62,6 +62,19 @@ Routes obligatoires de la norme (tableau 1 du Flow Service) :
 | `GET /v1/webhooks`                 | Lister les webhooks du porteur du jeton                                                                           |
 | `POST /v1/webhooks`                | Souscrire à un webhook → **201** `{ webhookId, signingKey, createdAt }`                                           |
 | `DELETE /v1/webhooks/{webhookUid}` | Se désabonner → **204**                                                                                           |
+
+Routes de l'annuaire (Directory Service, en lecture seule) :
+
+| Route                                                         | Description                                                  |
+| ------------------------------------------------------------- | ------------------------------------------------------------ |
+| `POST /v1/siren/search`                                       | Rechercher des unités légales (SIREN)                        |
+| `GET /v1/siren/code-insee:{siren}`                            | Récupérer une unité légale par SIREN (ou `id-instance:{id}`) |
+| `POST /v1/siret/search`                                       | Rechercher des établissements (SIRET)                        |
+| `GET /v1/siret/code-insee:{siret}`                            | Récupérer un établissement par SIRET (ou `id-instance:{id}`) |
+| `POST /v1/routing-code/search`                                | Rechercher des codes de routage                              |
+| `GET /v1/routing-code/siret:{siret}/code:{routingIdentifier}` | Récupérer un code de routage (ou `id-instance:{id}`)         |
+| `POST /v1/directory-line/search`                              | Rechercher des lignes d'annuaire                             |
+| `GET /v1/directory-line/code:{addressingIdentifier}`          | Récupérer une ligne d'annuaire (ou `id-instance:{id}`)       |
 
 Toutes les erreurs suivent le schéma `Error` du contrat : `{ "errorCode": "...", "errorMessage": "..." }`.
 
@@ -197,6 +210,32 @@ Deux garde-fous protègent le mock contre les abus :
 - **Quota** : le nombre de webhooks est plafonné par `MAX_WEBHOOKS` (défaut `50`, `0` = illimité). Une souscription au-delà du quota renvoie `403 WEBHOOK_LIMIT_REACHED`.
 - **Anti-SSRF** : le `callbackUrl` doit être en `http`/`https`, sans identifiants intégrés, et ne doit pas cibler une adresse privée, loopback, link-local ou réservée (le nom d'hôte est résolu par DNS et revérifié à chaque émission pour contrer le DNS rebinding). Un `callbackUrl` interdit renvoie `400 INVALID_CALLBACK_URL`. Pour tester en local contre `127.0.0.1`, mettez `WEBHOOK_ALLOW_PRIVATE=true`.
 
+### 6. Trouver la plateforme d'un destinataire dans l'annuaire
+
+L'annuaire contient un jeu fixe d'entreprises fictives (SIREN et SIRET valides au sens de Luhn), identique à chaque démarrage :
+
+| SIREN       | Raison sociale       | Lignes d'annuaire                                                      |
+| ----------- | -------------------- | ---------------------------------------------------------------------- |
+| `300014784` | ACME Industries      | au SIREN, et au SIRET `30001478400023` (usine de Lyon)                 |
+| `412568909` | Boulangerie Martin   | au SIRET `41256890900011`                                              |
+| `217500032` | Commune de Testville | entité publique, codes de routage `SERV-FINANCES` et `SERV-TECHNIQUE`  |
+| `521876342` | Transports Durand    | au SIREN, sur une autre plateforme (`0001`)                            |
+| `639241074` | Ateliers du Rhône    | unité cessée (`administrativeStatus: "C"`), aucune ligne : introuvable |
+
+Une ligne d'annuaire est adressée par `SIREN`, `SIREN_SIRET` ou `SIREN_SIRET_CODEROUTAGE`, et donne la plateforme de réception (`platform.registrationNumber`, `0000` pour le mock) :
+
+```bash
+curl -s http://localhost:3000/v1/directory-line/code:412568909_41256890900011 \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -s -X POST http://localhost:3000/v1/directory-line/search \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"filters":{"siren":"217500032"},"limit":10,"ignore":0}'
+# => 200 { "total": 2, "limit": 10, "ignore": 0, "results": [ ... ] }
+```
+
+Le corps d'une recherche est `{ filters, limit, ignore }`, tous optionnels. Les critères de `filters` sont comparés à l'égalité, sauf `businessName` (SIREN) et `name` (SIRET), cherchés sans tenir compte de la casse ; un critère inconnu ou qui n'est pas une valeur simple renvoie `400 INVALID_FILTER`, un autre paramètre du corps `400 INVALID_PARAMETER`. Une recherche rend au plus 200 résultats : au-delà, la réponse est tronquée en `206`. Un identifiant mal formé renvoie `400 INVALID_IDENTIFIER`, un identifiant absent `404 MISSING_RESOURCE`.
+
 ## Configuration (variables d'environnement)
 
 Toute la configuration est centralisée, typée et validée dans [`src/config.ts`](src/config.ts) : les modules ne lisent jamais `process.env` directement. Une valeur invalide (entier, booléen, borne) arrête le démarrage avec un message explicite.
@@ -246,6 +285,7 @@ L'application est construite par `buildApp()` ([`src/app.ts`](src/app.ts)), ce q
 ## Conformité et limites
 
 - Mock aligné sur le contrat **AFNOR Flow Service 1.3.0** : dépôt `multipart` `file` + `flowInfo` → `202` `FullFlowInfo`, recherche `{ where, limit, cursor }` → `SearchFlowContent` avec pagination par curseur et résultats `Flow`, `GET` avec `docType` `Metadata`/`Original`/`Converted`/`ReadableView`, ressource `Webhook` avec callbacks signés HMAC-SHA-256, schéma d'erreur `Error` `{ errorCode, errorMessage }`, OAuth2 bearer. Les routes `/v1/admin/*` et la vue enrichie de la console sont **hors contrat** (outillage de test).
+- L'annuaire couvre la consultation du Directory Service (recherche et lecture des SIREN, SIRET, codes de routage et lignes d'annuaire) sur un jeu de données fixe ; la création et la modification des lignes ne sont pas simulées.
 - Les XML UBL/CII générés sont structurellement représentatifs (EN 16931, SIREN/SIRET valides au sens de la clé de Luhn, TVA intracom cohérente) mais **non validés par schématron**, suffisant pour tester le transport, le parsing et l'orchestration, pas pour valider la conformité sémantique.
 - Le `ReadableView` est un vrai PDF, mais pas un Factur-X PDF/A-3 complet.
 - Stockage **en mémoire** : tout est perdu au redémarrage du conteneur (comportement voulu pour un environnement de test).

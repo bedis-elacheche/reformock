@@ -16,6 +16,7 @@ import { getOidcDiscovery } from "./routes/well-known.ts";
 import { registerFlowRoutes } from "./routes/flows/index.ts";
 import { registerWebhookRoutes } from "./routes/webhooks/index.ts";
 import { registerAdminRoutes } from "./routes/admin/index.ts";
+import { registerDirectoryRoutes } from "./routes/directory/index.ts";
 
 import type { FastifyInstance, FastifyError, FastifyReply, FastifyRequest } from "fastify";
 import type { Res } from "./utils/http.ts";
@@ -84,6 +85,7 @@ export async function buildApp(): Promise<FastifyInstance> {
 
         registerFlowRoutes(secure);
         registerWebhookRoutes(secure);
+        registerDirectoryRoutes(secure);
         registerAdminRoutes(secure);
       });
     },
